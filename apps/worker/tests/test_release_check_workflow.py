@@ -10,6 +10,7 @@ from typing import Any
 
 from mistralai import workflows
 from mistralai.workflows.testing import create_test_worker
+
 from worker.workflows.release_check import ReleaseSuspicionCheck
 
 WORKFLOW_EXECUTION_TIMEOUT = timedelta(seconds=10)

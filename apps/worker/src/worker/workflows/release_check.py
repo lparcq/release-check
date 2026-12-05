@@ -1,16 +1,28 @@
-"""Release-check workflow: summarize every commit in a release and flag suspicious changes.
+"""Release-check workflows: summarize the commits behind a release tag and flag suspicious changes.
 
-Give it a GitHub ``owner/repo`` and a release tag. The workflow resolves the
-commit range back to the previous tag, classifies each commit (comments, minor
-code change, major code change), flags suspicious signals (opaque encoded or
-binary data, suspicious URLs, code unrelated to the repository's purpose,
-massive amounts of change) and returns a Markdown report.
+Two entry points share one analysis pipeline:
+
+- ``release_suspicion_check`` — an API-style workflow with structured input/output,
+  for scripts, schedules and the API.
+- ``release_check_assistant`` — a conversational workflow publishable in Vibe: it
+  asks for a repository and release tag in chat, runs the check and returns the
+  Markdown report.
+
+Both classify every commit (comments, minor code change, major code change) and
+flag suspicious signals (opaque encoded or binary data, suspicious URLs, code
+unrelated to the repository's purpose, massive amounts of change).
 """
 
-from mistralai import workflows
+import re
+
+import mistralai.workflows.plugins.mistralai as workflows_mistralai
+import mistralai.workflows as workflows
 from pydantic import BaseModel, Field
 
 from worker.workflows import analysis, github_api
+
+_REQUEST_TIMEOUT = 60 * 30
+_MAX_INPUT_ATTEMPTS = 5
 
 
 class ReleaseCheckInput(BaseModel):
@@ -51,180 +63,309 @@ class ReleaseCheckOutput(BaseModel):
     commits: list[CommitFinding]
 
 
+def _clean_repository(raw: str) -> str:
+    repository = raw.strip()
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
+        repository = repository.removeprefix(prefix)
+    return repository.removesuffix(".git")
+
+
+def _valid_repository(repository: str) -> bool:
+    if repository.count("/") != 1:
+        return False
+    owner, name = repository.split("/")
+    return (
+        bool(owner)
+        and bool(name)
+        and all(character.isalnum() or character in "-_." for character in owner + name)
+    )
+
+
+def parse_release_request(text: str) -> ReleaseCheckInput | None:
+    """Parse a chat message like ``owner/repo v1.2.3`` or ``https://github.com/owner/repo@v1.2.3``.
+
+    Returns None when no repository, or no plausible tag, can be extracted.
+    """
+    repository_match = _REPOSITORY_PATTERN.search(text)
+    if repository_match is None:
+        return None
+    repository = _clean_repository(repository_match.group())
+    if not _valid_repository(repository):
+        return None
+
+    tag = _extract_tag(text[repository_match.end() :])
+    if tag is None:
+        return None
+    return ReleaseCheckInput(repository=repository, release_tag=tag)
+
+
+_REPOSITORY_PATTERN = re.compile(
+    r"(?:https?://github\.com/|git@github\.com:)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+)
+_EXPLICIT_TAG_PATTERN = re.compile(r"@([A-Za-z0-9][A-Za-z0-9._+-]*)")
+_TAG_KEYWORD_PATTERN = re.compile(
+    r"\btag\s+([A-Za-z0-9][A-Za-z0-9._+-]*)", re.IGNORECASE
+)
+_VERSION_LIKE_PATTERN = re.compile(
+    r"\b([A-Za-z0-9][A-Za-z0-9._+-]*\d[A-Za-z0-9._+-]*)\b"
+)
+
+
+def _extract_tag(rest: str) -> str | None:
+    """Extract a tag from the text after the repository.
+
+    Accepted forms: an explicit ``@v1.2.3``, a ``tag v1.2.3`` keyword, or any
+    digit-containing token (version-like). Plain words like "please" are not tags.
+    """
+    for pattern in (_EXPLICIT_TAG_PATTERN, _TAG_KEYWORD_PATTERN, _VERSION_LIKE_PATTERN):
+        match = pattern.search(rest)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+async def run_release_check(data: ReleaseCheckInput) -> ReleaseCheckOutput:
+    """Resolve the release range, analyze every commit and build the report."""
+    repository = _clean_repository(data.repository)
+    if not _valid_repository(repository):
+        raise workflows.WorkflowError(
+            f"invalid repository {data.repository!r}: expected 'owner/repo'"
+        )
+
+    await github_api.fetch_repository(repository)
+    languages = await github_api.fetch_languages(repository)
+    language_profile = analysis.language_suffix_profile(languages)
+
+    release_commit_date = await github_api.fetch_commit_date(
+        repository, data.release_tag
+    )
+    if release_commit_date is None:
+        raise workflows.WorkflowError(
+            f"tag {data.release_tag!r} not found (or not resolvable) in {repository}"
+        )
+
+    previous_tag = await _previous_tag(
+        repository, data.release_tag, release_commit_date
+    )
+
+    if previous_tag is not None:
+        comparison = await github_api.fetch_compare(
+            repository, previous_tag, data.release_tag
+        )
+        commit_entries = list(comparison.get("commits", []))
+        range_description = f"`{previous_tag}` → `{data.release_tag}`"
+    else:
+        commit_entries = list(
+            await github_api.fetch_commits_at_ref(
+                repository, data.release_tag, data.max_commits
+            )
+        )
+        range_description = (
+            f"no previous tag found; the last {len(commit_entries)} commit(s) ending at "
+            f"`{data.release_tag}`"
+        )
+
+    commit_entries = commit_entries[: data.max_commits]
+
+    findings: list[CommitFinding] = []
+    sections: list[str] = []
+    for entry in commit_entries:
+        sha = entry.get("sha", "")
+        detail = await github_api.fetch_commit_detail(repository, sha)
+        files = [
+            analysis.CommitFile(
+                filename=file.get("filename", ""),
+                status=file.get("status", "modified"),
+                additions=file.get("additions", 0),
+                deletions=file.get("deletions", 0),
+                patch=file.get("patch"),
+            )
+            for file in detail.get("files", [])
+        ]
+        commit_analysis = analysis.analyze_commit(files, language_profile)
+        commit_info = detail.get("commit", {})
+        message = commit_info.get("message", "")
+        author = (commit_info.get("author") or {}).get("name")
+        date = (commit_info.get("committer") or {}).get("date")
+        findings.append(
+            CommitFinding(
+                sha=sha,
+                message=message.splitlines()[0] if message else "",
+                author=author,
+                date=date,
+                change_types=commit_analysis.change_types,
+                suspicious=commit_analysis.suspicious,
+                files_changed=commit_analysis.files_changed,
+                additions=commit_analysis.additions,
+                deletions=commit_analysis.deletions,
+            )
+        )
+        sections.append(
+            analysis.format_commit_section(sha, message, author, date, commit_analysis)
+        )
+
+    suspicious_commit_count = sum(1 for finding in findings if finding.suspicious)
+    report = _build_report(
+        repository=repository,
+        release_tag=data.release_tag,
+        range_description=range_description,
+        findings=findings,
+        suspicious_commit_count=suspicious_commit_count,
+        sections=sections,
+    )
+
+    return ReleaseCheckOutput(
+        repository=repository,
+        release_tag=data.release_tag,
+        previous_tag=previous_tag,
+        range_description=range_description,
+        commit_count=len(findings),
+        suspicious_commit_count=suspicious_commit_count,
+        report_markdown=report,
+        commits=findings,
+    )
+
+
+async def _previous_tag(
+    repository: str, release_tag: str, release_commit_date: str
+) -> str | None:
+    """Return the tag whose commit is the newest strictly before the release tag's commit.
+
+    GitHub's tag listing order is not documented as date-ordered, so candidate tags
+    (capped to keep the API cost bounded) are resolved to their commit dates first.
+    """
+    tags: list[dict] = []
+    for page in range(1, 4):
+        entries = await github_api.fetch_tags_page(repository, page)
+        tags.extend(entries)
+        if len(entries) < 100:
+            break
+
+    candidates = [tag for tag in tags if tag.get("name") != release_tag][:30]
+    best_name: str | None = None
+    best_date: str | None = None
+    for tag in candidates:
+        name = tag.get("name", "")
+        date = await github_api.fetch_commit_date(repository, name)
+        if date is None or date >= release_commit_date:
+            continue
+        if best_date is None or date > best_date:
+            best_name, best_date = name, date
+    return best_name
+
+
+def _build_report(
+    repository: str,
+    release_tag: str,
+    range_description: str,
+    findings: list[CommitFinding],
+    suspicious_commit_count: int,
+    sections: list[str],
+) -> str:
+    lines = [
+        f"# Release check: `{repository}` @ `{release_tag}`",
+        "",
+        f"- Commit range: {range_description}",
+        f"- Commits analyzed: {len(findings)}",
+        f"- Commits with suspicious findings: {suspicious_commit_count}",
+    ]
+    if suspicious_commit_count:
+        lines += ["", "## Flagged commits", ""]
+        for finding in findings:
+            if not finding.suspicious:
+                continue
+            lines.append(
+                f"- `{finding.sha[:10]}` — {finding.message}: {len(finding.suspicious)} finding(s)"
+            )
+            for flag in finding.suspicious:
+                lines.append(f"  - ⚠️ {flag}")
+    lines += ["", "## Commit details", ""]
+    if sections:
+        lines += [section + "\n\n---" for section in sections[:-1]]
+        lines.append(sections[-1])
+    else:
+        lines.append("_No commits found in this range._")
+    return "\n".join(lines)
+
+
 @workflows.workflow.define(name="release_suspicion_check")
 class ReleaseSuspicionCheck:
     """Check the commits behind a release tag for suspicious activity."""
 
     @workflows.workflow.entrypoint
     async def run(self, data: ReleaseCheckInput) -> ReleaseCheckOutput:
-        repository = (
-            data.repository.strip()
-            .removeprefix("https://github.com/")
-            .removesuffix(".git")
-        )
-        if (
-            repository.count("/") != 1
-            or not repository.replace("/", "")
-            .replace("-", "")
-            .replace("_", "")
-            .replace(".", "")
-            .isalnum()
-        ):
-            raise workflows.WorkflowError(
-                f"invalid repository {data.repository!r}: expected 'owner/repo'"
-            )
+        return await run_release_check(data)
 
-        await github_api.fetch_repository(repository)
-        languages = await github_api.fetch_languages(repository)
-        language_profile = analysis.language_suffix_profile(languages)
 
-        release_commit_date = await github_api.fetch_commit_date(
-            repository, data.release_tag
-        )
-        if release_commit_date is None:
-            raise workflows.WorkflowError(
-                f"tag {data.release_tag!r} not found (or not resolvable) in {repository}"
-            )
+@workflows.workflow.define(name="release_check_assistant")
+class ReleaseCheckAssistant(workflows.InteractiveWorkflow):
+    """Conversational release check, publishable in Vibe."""
 
-        previous_tag = await self._previous_tag(
-            repository, data.release_tag, release_commit_date
+    @workflows.workflow.entrypoint
+    async def run(self) -> workflows_mistralai.ChatAssistantWorkflowOutput:
+        await workflows_mistralai.send_assistant_message(
+            "I audit the commits behind a GitHub release tag for suspicious activity "
+            "(encoded or binary data, suspicious URLs, code unrelated to the "
+            "repository, massive changes).\n\n"
+            "Give me a repository and a release tag, for example: `owner/repo v1.2.3`."
         )
 
-        if previous_tag is not None:
-            comparison = await github_api.fetch_compare(
-                repository, previous_tag, data.release_tag
-            )
-            commit_entries = list(comparison.get("commits", []))
-            range_description = f"`{previous_tag}` → `{data.release_tag}`"
-        else:
-            commit_entries = await github_api.fetch_commits_at_ref(
-                repository, data.release_tag, data.max_commits
-            )
-            commit_entries = list(commit_entries)
-            range_description = (
-                f"no previous tag found; the last {len(commit_entries)} commit(s) ending at "
-                f"`{data.release_tag}`"
-            )
-
-        commit_entries = commit_entries[: data.max_commits]
-
-        findings: list[CommitFinding] = []
-        sections: list[str] = []
-        for entry in commit_entries:
-            sha = entry.get("sha", "")
-            detail = await github_api.fetch_commit_detail(repository, sha)
-            files = [
-                analysis.CommitFile(
-                    filename=file.get("filename", ""),
-                    status=file.get("status", "modified"),
-                    additions=file.get("additions", 0),
-                    deletions=file.get("deletions", 0),
-                    patch=file.get("patch"),
+        for _ in range(_MAX_INPUT_ATTEMPTS):
+            try:
+                user_input = await self.wait_for_input(
+                    workflows_mistralai.ChatInput(
+                        prompt="e.g. owner/repo v1.2.3",
+                    ),
+                    timeout=_REQUEST_TIMEOUT,
                 )
-                for file in detail.get("files", [])
-            ]
-            commit_analysis = analysis.analyze_commit(files, language_profile)
-            commit_info = detail.get("commit", {})
-            message = commit_info.get("message", "")
-            author = (commit_info.get("author") or {}).get("name")
-            date = (commit_info.get("committer") or {}).get("date")
-            findings.append(
-                CommitFinding(
-                    sha=sha,
-                    message=message.splitlines()[0] if message else "",
-                    author=author,
-                    date=date,
-                    change_types=commit_analysis.change_types,
-                    suspicious=commit_analysis.suspicious,
-                    files_changed=commit_analysis.files_changed,
-                    additions=commit_analysis.additions,
-                    deletions=commit_analysis.deletions,
+            except TimeoutError:
+                return workflows_mistralai.ChatAssistantWorkflowOutput(
+                    content=[
+                        workflows_mistralai.TextOutput(
+                            text="No answer received; closing the release check."
+                        )
+                    ]
                 )
+
+            text = " ".join(
+                part.text for part in (user_input.message or []) if part.text
             )
-            sections.append(
-                analysis.format_commit_section(
-                    sha, message, author, date, commit_analysis
+            parsed = parse_release_request(text)
+            if parsed is None:
+                await workflows_mistralai.send_assistant_message(
+                    "I couldn't read that. Use `owner/repo v1.2.3` (also accepted: "
+                    "`https://github.com/owner/repo@v1.2.3`)."
                 )
-            )
-
-        suspicious_commit_count = sum(1 for finding in findings if finding.suspicious)
-        report = self._build_report(
-            repository=repository,
-            release_tag=data.release_tag,
-            range_description=range_description,
-            findings=findings,
-            suspicious_commit_count=suspicious_commit_count,
-            sections=sections,
-        )
-
-        return ReleaseCheckOutput(
-            repository=repository,
-            release_tag=data.release_tag,
-            previous_tag=previous_tag,
-            range_description=range_description,
-            commit_count=len(findings),
-            suspicious_commit_count=suspicious_commit_count,
-            report_markdown=report,
-            commits=findings,
-        )
-
-    async def _previous_tag(
-        self, repository: str, release_tag: str, release_commit_date: str
-    ) -> str | None:
-        """Return the tag whose commit is the newest strictly before the release tag's commit.
-
-        GitHub's tag listing order is not documented as date-ordered, so candidate tags
-        (capped to keep the API cost bounded) are resolved to their commit dates first.
-        """
-        tags: list[dict] = []
-        for page in range(1, 4):
-            entries = await github_api.fetch_tags_page(repository, page)
-            tags.extend(entries)
-            if len(entries) < 100:
-                break
-
-        candidates = [tag for tag in tags if tag.get("name") != release_tag][:30]
-        best_name: str | None = None
-        best_date: str | None = None
-        for tag in candidates:
-            name = tag.get("name", "")
-            date = await github_api.fetch_commit_date(repository, name)
-            if date is None or date >= release_commit_date:
                 continue
-            if best_date is None or date > best_date:
-                best_name, best_date = name, date
-        return best_name
 
-    def _build_report(
-        self,
-        repository: str,
-        release_tag: str,
-        range_description: str,
-        findings: list[CommitFinding],
-        suspicious_commit_count: int,
-        sections: list[str],
-    ) -> str:
-        lines = [
-            f"# Release check: `{repository}` @ `{release_tag}`",
-            "",
-            f"- Commit range: {range_description}",
-            f"- Commits analyzed: {len(findings)}",
-            f"- Commits with suspicious findings: {suspicious_commit_count}",
-        ]
-        if suspicious_commit_count:
-            lines += ["", "## Flagged commits", ""]
-            for finding in findings:
-                if not finding.suspicious:
-                    continue
-                lines.append(
-                    f"- `{finding.sha[:10]}` — {finding.message}: {len(finding.suspicious)} finding(s)"
+            try:
+                result = await run_release_check(parsed)
+            except workflows.WorkflowError as error:
+                await workflows_mistralai.send_assistant_message(
+                    f"That check failed: {error}. Give me another repository and tag."
                 )
-                for flag in finding.suspicious:
-                    lines.append(f"  - ⚠️ {flag}")
-        lines += ["", "## Commit details", ""]
-        if sections:
-            lines += [section + "\n\n---" for section in sections[:-1]]
-            lines.append(sections[-1])
-        else:
-            lines.append("_No commits found in this range._")
-        return "\n".join(lines)
+                continue
+
+            return workflows_mistralai.ChatAssistantWorkflowOutput(
+                content=[workflows_mistralai.TextOutput(text=result.report_markdown)],
+                structuredContent={
+                    "repository": result.repository,
+                    "release_tag": result.release_tag,
+                    "previous_tag": result.previous_tag,
+                    "commit_count": result.commit_count,
+                    "suspicious_commit_count": result.suspicious_commit_count,
+                    "commits": [
+                        finding.model_dump(exclude={"message"})
+                        for finding in result.commits
+                    ],
+                },
+            )
+
+        return workflows_mistralai.ChatAssistantWorkflowOutput(
+            content=[
+                workflows_mistralai.TextOutput(
+                    text="Too many unreadable answers; closing the release check. "
+                    "Start me again with `owner/repo v1.2.3`."
+                )
+            ]
+        )
