@@ -1,0 +1,105 @@
+"""GitHub REST API activities for the release-check workflow.
+
+All network I/O lives here; the workflow only awaits these activities. The
+optional ``GITHUB_TOKEN`` (a Mistral workspace secret resolved through
+:mod:`env.github`) raises the API rate limit and unlocks private repositories;
+without it only public repositories are reachable at the unauthenticated limit.
+"""
+
+from datetime import timedelta
+from typing import Any
+
+from mistralai import workflows
+
+with workflows.workflow.unsafe.imports_passed_through():
+    from env.github import env as github_env
+
+_GITHUB_API_BASE = "https://api.github.com"
+_API_HEADERS = {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+
+async def _get_json(path: str, params: dict[str, str] | None = None) -> Any:
+    import httpx
+
+    headers = dict(_API_HEADERS)
+    token = github_env.github_token
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    async with httpx.AsyncClient(base_url=_GITHUB_API_BASE, timeout=30.0) as client:
+        response = await client.get(path, params=params, headers=headers)
+        response.raise_for_status()
+        return response.json()
+
+
+@workflows.activity(
+    name="github_fetch_repository",
+    start_to_close_timeout=timedelta(seconds=30),
+)
+async def fetch_repository(repository: str) -> dict[str, Any]:
+    """Fetch repository metadata; doubles as an existence/permission check."""
+    return await _get_json(f"/repos/{repository}")
+
+
+@workflows.activity(
+    name="github_fetch_languages",
+    start_to_close_timeout=timedelta(seconds=30),
+)
+async def fetch_languages(repository: str) -> dict[str, int]:
+    """Fetch the repository's language breakdown, used as the code-profile baseline."""
+    return await _get_json(f"/repos/{repository}/languages")
+
+
+@workflows.activity(
+    name="github_fetch_tags_page",
+    start_to_close_timeout=timedelta(seconds=30),
+)
+async def fetch_tags_page(repository: str, page: int) -> list[dict[str, Any]]:
+    """Fetch one page (up to 100 entries) of the repository's tags."""
+    return await _get_json(
+        f"/repos/{repository}/tags", params={"per_page": "100", "page": str(page)}
+    )
+
+
+@workflows.activity(
+    name="github_fetch_commit_date",
+    start_to_close_timeout=timedelta(seconds=30),
+)
+async def fetch_commit_date(repository: str, ref: str) -> str | None:
+    """Fetch the commit date of a tag or SHA (ISO 8601), or None when unavailable."""
+    commit = await _get_json(f"/repos/{repository}/commits/{ref}")
+    date = commit.get("commit", {}).get("committer", {}).get("date")
+    return date if isinstance(date, str) else None
+
+
+@workflows.activity(
+    name="github_fetch_compare",
+    start_to_close_timeout=timedelta(seconds=60),
+)
+async def fetch_compare(repository: str, base: str, head: str) -> dict[str, Any]:
+    """Fetch the three-dot compare between two refs, including the commit list."""
+    return await _get_json(f"/repos/{repository}/compare/{base}...{head}")
+
+
+@workflows.activity(
+    name="github_fetch_commits_at_ref",
+    start_to_close_timeout=timedelta(seconds=30),
+)
+async def fetch_commits_at_ref(
+    repository: str, ref: str, per_page: int
+) -> list[dict[str, Any]]:
+    """Fetch the commit history ending at a ref, newest first."""
+    return await _get_json(
+        f"/repos/{repository}/commits", params={"sha": ref, "per_page": str(per_page)}
+    )
+
+
+@workflows.activity(
+    name="github_fetch_commit_detail",
+    start_to_close_timeout=timedelta(seconds=60),
+)
+async def fetch_commit_detail(repository: str, sha: str) -> dict[str, Any]:
+    """Fetch one commit with its changed files and patches."""
+    return await _get_json(f"/repos/{repository}/commits/{sha}")
