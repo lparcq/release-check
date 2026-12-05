@@ -297,7 +297,15 @@ class ReleaseSuspicionCheck:
         return await run_release_check(data)
 
 
-@workflows.workflow.define(name="release_check_assistant")
+@workflows.workflow.define(
+    name="release_check_assistant",
+    workflow_display_name="Release Check",
+    workflow_description=(
+        "Audits the commits behind a GitHub release tag for suspicious activity: "
+        "encoded or binary data, suspicious URLs, code unrelated to the repository, "
+        "massive changes. Give it a repository and a release tag."
+    ),
+)
 class ReleaseCheckAssistant(workflows.InteractiveWorkflow):
     """Conversational release check, publishable in Vibe."""
 
