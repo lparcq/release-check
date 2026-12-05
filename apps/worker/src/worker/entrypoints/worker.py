@@ -8,8 +8,8 @@ conflicting copies.
 import asyncio
 import signal
 
-import mistralai.workflows as workflows
 import structlog
+from mistralai import workflows
 from mistralai_capabilities.workflows import client as workflows_client
 
 logger = structlog.get_logger("workflows")

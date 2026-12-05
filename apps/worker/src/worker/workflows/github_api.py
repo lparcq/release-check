@@ -68,8 +68,19 @@ async def fetch_tags_page(repository: str, page: int) -> list[dict[str, Any]]:
     start_to_close_timeout=timedelta(seconds=30),
 )
 async def fetch_commit_date(repository: str, ref: str) -> str | None:
-    """Fetch the commit date of a tag or SHA (ISO 8601), or None when unavailable."""
-    commit = await _get_json(f"/repos/{repository}/commits/{ref}")
+    """Fetch the commit date of a tag or SHA (ISO 8601), or None when unavailable.
+
+    A missing ref (404, or 422 'No commit found for SHA') resolves to None instead of
+    failing the activity, so the workflow can report an unknown tag cleanly.
+    """
+    import httpx
+
+    try:
+        commit = await _get_json(f"/repos/{repository}/commits/{ref}")
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in (404, 422):
+            return None
+        raise
     date = commit.get("commit", {}).get("committer", {}).get("date")
     return date if isinstance(date, str) else None
 
