@@ -345,8 +345,6 @@ class ReleaseWatchOutput(BaseModel):
 
 async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
     """Check every watched repository for releases newer than the recorded tag."""
-    import httpx
-
     repositories = data.repositories
     if repositories is None:
         watch_file = await github_api.fetch_file_content(
@@ -356,31 +354,25 @@ async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
 
     state: dict[str, str] = {}
     state_sha: str | None = None
-    try:
-        state_file = await github_api.fetch_file_content(
-            _CONFIG_REPOSITORY, _STATE_PATH, _CONFIG_BRANCH
-        )
+    state_file = await github_api.fetch_file_content(
+        _CONFIG_REPOSITORY, _STATE_PATH, _CONFIG_BRANCH
+    )
+    if state_file is not None:
         state = json.loads(state_file["text"])
         state_sha = state_file.get("sha")
-    except httpx.HTTPStatusError as error:
-        if error.response.status_code != 404:
-            raise
 
     results: list[RepoWatchResult] = []
     changed = False
     for raw in repositories:
         repository = _clean_repository(raw)
-        try:
-            release = await github_api.fetch_latest_release(repository)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code == 404:
-                results.append(
-                    RepoWatchResult(
-                        repository=repository, status="error: no releases found"
-                    )
+        release = await github_api.fetch_latest_release(repository)
+        if release is None:
+            results.append(
+                RepoWatchResult(
+                    repository=repository, status="error: no releases found"
                 )
-                continue
-            raise
+            )
+            continue
 
         latest_tag = release.get("tag_name")
         if not isinstance(latest_tag, str) or not latest_tag:
