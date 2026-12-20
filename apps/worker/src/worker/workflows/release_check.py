@@ -1,15 +1,13 @@
 """Release-check workflows: summarize the commits behind a release tag and flag suspicious changes.
 
-Three entry points share one analysis pipeline:
+Two entry points share one analysis pipeline:
 
 - `release_suspicion_check` — an API-style workflow with structured input/output,
   for scripts, schedules and the API.
-- `release_check_assistant` — a conversational workflow publishable in Vibe: it
-  asks for a repository and release tag in chat, runs the check and returns the
-  Markdown report.
 - `release_watch` — an API-style workflow that checks every repository on the
-  watchlist for releases newer than the last recorded tag, audits the new range
-  and records the checked tag on the workflow data branch.
+  watchlist for releases newer than the last recorded tag, audits the new
+  commits and records its progress on the workflow data branch, queueing what
+  exceeds the run cap so later runs resume without skipping commits.
 
 All classify every commit (comments, minor code change, major code change) and
 flag suspicious signals (opaque encoded or binary data, suspicious URLs, code
@@ -19,14 +17,10 @@ unrelated to the repository's purpose, massive amounts of change).
 import json
 import re
 
-import mistralai.workflows.plugins.mistralai as workflows_mistralai
 import mistralai.workflows as workflows
 from pydantic import BaseModel, Field
 
 from worker.workflows import analysis, github_api
-
-_REQUEST_TIMEOUT = 60 * 30
-_MAX_INPUT_ATTEMPTS = 5
 
 _CONFIG_REPOSITORY = "lparcq/release-check"
 _CONFIG_BRANCH = "workflow/release_suspicion_check"
@@ -95,49 +89,6 @@ def _valid_repository(repository: str) -> bool:
         and bool(name)
         and all(character.isalnum() or character in "-_." for character in owner + name)
     )
-
-
-def parse_release_request(text: str) -> ReleaseCheckInput | None:
-    """Parse a chat message like `owner/repo v1.2.3` or `https://github.com/owner/repo@v1.2.3`.
-
-    Returns None when no repository, or no plausible tag, can be extracted.
-    """
-    repository_match = _REPOSITORY_PATTERN.search(text)
-    if repository_match is None:
-        return None
-    repository = _clean_repository(repository_match.group())
-    if not _valid_repository(repository):
-        return None
-
-    tag = _extract_tag(text[repository_match.end() :])
-    if tag is None:
-        return None
-    return ReleaseCheckInput(repository=repository, release_tag=tag)
-
-
-_REPOSITORY_PATTERN = re.compile(
-    r"(?:https?://github\.com/|git@github\.com:)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
-)
-_EXPLICIT_TAG_PATTERN = re.compile(r"@([A-Za-z0-9][A-Za-z0-9._+-]*)")
-_TAG_KEYWORD_PATTERN = re.compile(
-    r"\btag\s+([A-Za-z0-9][A-Za-z0-9._+-]*)", re.IGNORECASE
-)
-_VERSION_LIKE_PATTERN = re.compile(
-    r"\b([A-Za-z0-9][A-Za-z0-9._+-]*\d[A-Za-z0-9._+-]*)\b"
-)
-
-
-def _extract_tag(rest: str) -> str | None:
-    """Extract a tag from the text after the repository.
-
-    Accepted forms: an explicit `@v1.2.3`, a `tag v1.2.3` keyword, or any
-    digit-containing token (version-like). Plain words like "please" are not tags.
-    """
-    for pattern in (_EXPLICIT_TAG_PATTERN, _TAG_KEYWORD_PATTERN, _VERSION_LIKE_PATTERN):
-        match = pattern.search(rest)
-        if match is not None:
-            return match.group(1)
-    return None
 
 
 async def run_release_check(data: ReleaseCheckInput) -> ReleaseCheckOutput:
@@ -629,87 +580,3 @@ class ReleaseWatch:
     @workflows.workflow.entrypoint
     async def run(self, data: ReleaseWatchInput) -> ReleaseWatchOutput:
         return await run_release_watch(data)
-
-
-@workflows.workflow.define(
-    name="release_check_assistant",
-    workflow_display_name="Release Check",
-    workflow_description=(
-        "Audits the commits behind a GitHub release tag for suspicious activity: "
-        "encoded or binary data, suspicious URLs, code unrelated to the repository, "
-        "massive changes. Give it a repository and a release tag. "
-        "(depends on the GITHUB_TOKEN secret for API rate limit and optional "
-        "private access)"
-    ),
-)
-class ReleaseCheckAssistant(workflows.InteractiveWorkflow):
-    """Conversational release check, publishable in Vibe."""
-
-    @workflows.workflow.entrypoint
-    async def run(self) -> workflows_mistralai.ChatAssistantWorkflowOutput:
-        await workflows_mistralai.send_assistant_message(
-            "I audit the commits behind a GitHub release tag for suspicious activity "
-            "(encoded or binary data, suspicious URLs, code unrelated to the "
-            "repository, massive changes).\n\n"
-            "Give me a repository and a release tag, for example: `owner/repo v1.2.3`."
-        )
-
-        for _ in range(_MAX_INPUT_ATTEMPTS):
-            try:
-                user_input = await self.wait_for_input(
-                    workflows_mistralai.ChatInput(
-                        prompt="e.g. owner/repo v1.2.3",
-                    ),
-                    timeout=_REQUEST_TIMEOUT,
-                )
-            except TimeoutError:
-                return workflows_mistralai.ChatAssistantWorkflowOutput(
-                    content=[
-                        workflows_mistralai.TextOutput(
-                            text="No answer received; closing the release check."
-                        )
-                    ]
-                )
-
-            text = " ".join(
-                part.text for part in (user_input.message or []) if part.text
-            )
-            parsed = parse_release_request(text)
-            if parsed is None:
-                await workflows_mistralai.send_assistant_message(
-                    "I couldn't read that. Use `owner/repo v1.2.3` (also accepted: "
-                    "`https://github.com/owner/repo@v1.2.3`)."
-                )
-                continue
-
-            try:
-                result = await run_release_check(parsed)
-            except workflows.WorkflowError as error:
-                await workflows_mistralai.send_assistant_message(
-                    f"That check failed: {error}. Give me another repository and tag."
-                )
-                continue
-
-            return workflows_mistralai.ChatAssistantWorkflowOutput(
-                content=[workflows_mistralai.TextOutput(text=result.report_markdown)],
-                structuredContent={
-                    "repository": result.repository,
-                    "release_tag": result.release_tag,
-                    "previous_tag": result.previous_tag,
-                    "commit_count": result.commit_count,
-                    "suspicious_commit_count": result.suspicious_commit_count,
-                    "commits": [
-                        finding.model_dump(exclude={"message"})
-                        for finding in result.commits
-                    ],
-                },
-            )
-
-        return workflows_mistralai.ChatAssistantWorkflowOutput(
-            content=[
-                workflows_mistralai.TextOutput(
-                    text="Too many unreadable answers; closing the release check. "
-                    "Start me again with `owner/repo v1.2.3`."
-                )
-            ]
-        )
