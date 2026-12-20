@@ -1,18 +1,22 @@
 """Release-check workflows: summarize the commits behind a release tag and flag suspicious changes.
 
-Two entry points share one analysis pipeline:
+Three entry points share one analysis pipeline:
 
-- ``release_suspicion_check`` — an API-style workflow with structured input/output,
+- `release_suspicion_check` — an API-style workflow with structured input/output,
   for scripts, schedules and the API.
-- ``release_check_assistant`` — a conversational workflow publishable in Vibe: it
+- `release_check_assistant` — a conversational workflow publishable in Vibe: it
   asks for a repository and release tag in chat, runs the check and returns the
   Markdown report.
+- `release_watch` — an API-style workflow that checks every repository on the
+  watchlist for releases newer than the last recorded tag, audits the new range
+  and records the checked tag on the workflow data branch.
 
-Both classify every commit (comments, minor code change, major code change) and
+All classify every commit (comments, minor code change, major code change) and
 flag suspicious signals (opaque encoded or binary data, suspicious URLs, code
 unrelated to the repository's purpose, massive amounts of change).
 """
 
+import json
 import re
 
 import mistralai.workflows.plugins.mistralai as workflows_mistralai
@@ -24,6 +28,11 @@ from worker.workflows import analysis, github_api
 _REQUEST_TIMEOUT = 60 * 30
 _MAX_INPUT_ATTEMPTS = 5
 
+_CONFIG_REPOSITORY = "lparcq/release-check"
+_CONFIG_BRANCH = "workflow/release_suspicion_check"
+_WATCHLIST_PATH = "config/watched_repos.json"
+_STATE_PATH = "config/checked_tags.json"
+
 
 class ReleaseCheckInput(BaseModel):
     repository: str = Field(
@@ -31,6 +40,13 @@ class ReleaseCheckInput(BaseModel):
     )
     release_tag: str = Field(
         description='The release tag to check, for example "v1.2.3".'
+    )
+    previous_tag: str | None = Field(
+        default=None,
+        description=(
+            "Optional base tag of the checked range. By default the newest tag "
+            "strictly before release_tag is used."
+        ),
     )
     max_commits: int = Field(
         default=50,
@@ -82,7 +98,7 @@ def _valid_repository(repository: str) -> bool:
 
 
 def parse_release_request(text: str) -> ReleaseCheckInput | None:
-    """Parse a chat message like ``owner/repo v1.2.3`` or ``https://github.com/owner/repo@v1.2.3``.
+    """Parse a chat message like `owner/repo v1.2.3` or `https://github.com/owner/repo@v1.2.3`.
 
     Returns None when no repository, or no plausible tag, can be extracted.
     """
@@ -114,7 +130,7 @@ _VERSION_LIKE_PATTERN = re.compile(
 def _extract_tag(rest: str) -> str | None:
     """Extract a tag from the text after the repository.
 
-    Accepted forms: an explicit ``@v1.2.3``, a ``tag v1.2.3`` keyword, or any
+    Accepted forms: an explicit `@v1.2.3`, a `tag v1.2.3` keyword, or any
     digit-containing token (version-like). Plain words like "please" are not tags.
     """
     for pattern in (_EXPLICIT_TAG_PATTERN, _TAG_KEYWORD_PATTERN, _VERSION_LIKE_PATTERN):
@@ -144,9 +160,11 @@ async def run_release_check(data: ReleaseCheckInput) -> ReleaseCheckOutput:
             f"tag {data.release_tag!r} not found (or not resolvable) in {repository}"
         )
 
-    previous_tag = await _previous_tag(
-        repository, data.release_tag, release_commit_date
-    )
+    previous_tag = data.previous_tag
+    if previous_tag is None:
+        previous_tag = await _previous_tag(
+            repository, data.release_tag, release_commit_date
+        )
 
     if previous_tag is not None:
         comparison = await github_api.fetch_compare(
@@ -288,6 +306,142 @@ def _build_report(
     return "\n".join(lines)
 
 
+class RepoWatchResult(BaseModel):
+    repository: str
+    latest_tag: str | None = None
+    previously_checked_tag: str | None = None
+    status: str
+    suspicious_commit_count: int | None = None
+    report_markdown: str | None = None
+
+
+class ReleaseWatchInput(BaseModel):
+    repositories: list[str] | None = Field(
+        default=None,
+        description=(
+            "Repositories to check as owner/repo. Defaults to the watchlist "
+            "(config/watched_repos.json on the workflow data branch)."
+        ),
+    )
+    max_commits: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Cap on how many commits of each range are analyzed in detail.",
+    )
+    update_state: bool = Field(
+        default=True,
+        description=(
+            "Record the checked tags on the workflow data branch after the run. "
+            "Set to false for a dry run."
+        ),
+    )
+
+
+class ReleaseWatchOutput(BaseModel):
+    results: list[RepoWatchResult]
+    reports_markdown: str
+
+
+async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
+    """Check every watched repository for releases newer than the recorded tag."""
+    import httpx
+
+    repositories = data.repositories
+    if repositories is None:
+        watch_file = await github_api.fetch_file_content(
+            _CONFIG_REPOSITORY, _WATCHLIST_PATH, _CONFIG_BRANCH
+        )
+        repositories = json.loads(watch_file["text"])
+
+    state: dict[str, str] = {}
+    state_sha: str | None = None
+    try:
+        state_file = await github_api.fetch_file_content(
+            _CONFIG_REPOSITORY, _STATE_PATH, _CONFIG_BRANCH
+        )
+        state = json.loads(state_file["text"])
+        state_sha = state_file.get("sha")
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code != 404:
+            raise
+
+    results: list[RepoWatchResult] = []
+    changed = False
+    for raw in repositories:
+        repository = _clean_repository(raw)
+        try:
+            release = await github_api.fetch_latest_release(repository)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                results.append(
+                    RepoWatchResult(
+                        repository=repository, status="error: no releases found"
+                    )
+                )
+                continue
+            raise
+
+        latest_tag = release.get("tag_name")
+        if not isinstance(latest_tag, str) or not latest_tag:
+            results.append(
+                RepoWatchResult(
+                    repository=repository, status="error: latest release has no tag"
+                )
+            )
+            continue
+
+        checked_tag = state.get(repository)
+        if checked_tag == latest_tag:
+            results.append(
+                RepoWatchResult(
+                    repository=repository,
+                    latest_tag=latest_tag,
+                    previously_checked_tag=checked_tag,
+                    status="up-to-date",
+                )
+            )
+            continue
+
+        check = await run_release_check(
+            ReleaseCheckInput(
+                repository=repository,
+                release_tag=latest_tag,
+                previous_tag=checked_tag,
+                max_commits=data.max_commits,
+            )
+        )
+        state[repository] = latest_tag
+        changed = True
+        results.append(
+            RepoWatchResult(
+                repository=repository,
+                latest_tag=latest_tag,
+                previously_checked_tag=checked_tag,
+                status="checked",
+                suspicious_commit_count=check.suspicious_commit_count,
+                report_markdown=check.report_markdown,
+            )
+        )
+
+    if changed and data.update_state:
+        await github_api.write_file_content(
+            _CONFIG_REPOSITORY,
+            _STATE_PATH,
+            _CONFIG_BRANCH,
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            state_sha,
+            "release watch: record checked tags",
+        )
+
+    reports = "\n\n---\n\n".join(
+        result.report_markdown for result in results if result.report_markdown
+    )
+    if not reports:
+        reports = "No new releases to check."
+    return ReleaseWatchOutput(results=results, reports_markdown=reports)
+
+
 @workflows.workflow.define(name="release_suspicion_check")
 class ReleaseSuspicionCheck:
     """Check the commits behind a release tag for suspicious activity."""
@@ -295,6 +449,15 @@ class ReleaseSuspicionCheck:
     @workflows.workflow.entrypoint
     async def run(self, data: ReleaseCheckInput) -> ReleaseCheckOutput:
         return await run_release_check(data)
+
+
+@workflows.workflow.define(name="release_watch")
+class ReleaseWatch:
+    """Check watched repositories for releases newer than the recorded tag."""
+
+    @workflows.workflow.entrypoint
+    async def run(self, data: ReleaseWatchInput) -> ReleaseWatchOutput:
+        return await run_release_watch(data)
 
 
 @workflows.workflow.define(
