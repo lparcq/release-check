@@ -109,8 +109,26 @@ async def fetch_commit_date(repository: str, ref: str) -> str | None:
     start_to_close_timeout=timedelta(seconds=60),
 )
 async def fetch_compare(repository: str, base: str, head: str) -> dict[str, Any]:
-    """Fetch the three-dot compare between two refs, including the commit list."""
-    return await _get_json(f"/repos/{repository}/compare/{base}...{head}")
+    """Fetch the three-dot compare between two refs, as a trimmed commit list.
+
+    The raw compare payload (full diffs and patches) can exceed the workflow
+    event size limit on large ranges, so only the fields the workflow uses are
+    returned: total_commits and each commit's sha and message.
+    """
+    comparison = await _get_json(f"/repos/{repository}/compare/{base}...{head}")
+    commits = []
+    for entry in comparison.get("commits", []):
+        info = entry.get("commit", {})
+        commits.append(
+            {
+                "sha": entry.get("sha", ""),
+                "message": info.get("message", ""),
+            }
+        )
+    return {
+        "total_commits": comparison.get("total_commits"),
+        "commits": commits,
+    }
 
 
 @workflows.activity(
