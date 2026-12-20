@@ -51,7 +51,7 @@ class ReleaseCheckInput(BaseModel):
     max_commits: int = Field(
         default=50,
         ge=1,
-        le=200,
+        le=500,
         description="Cap on how many commits of the range are analyzed in detail.",
     )
 
@@ -326,7 +326,7 @@ class ReleaseWatchInput(BaseModel):
     max_commits: int = Field(
         default=50,
         ge=1,
-        le=200,
+        le=500,
         description="Cap on how many commits of each range are analyzed in detail.",
     )
     update_state: bool = Field(
