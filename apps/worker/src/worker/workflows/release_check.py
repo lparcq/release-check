@@ -312,6 +312,7 @@ class RepoWatchResult(BaseModel):
     previously_checked_tag: str | None = None
     status: str
     suspicious_commit_count: int | None = None
+    commits_remaining: int = 0
     report_markdown: str | None = None
 
 
@@ -327,13 +328,17 @@ class ReleaseWatchInput(BaseModel):
         default=50,
         ge=1,
         le=500,
-        description="Cap on how many commits of each range are analyzed in detail.",
+        description=(
+            "Cap on how many pending commits are reviewed per repository in one "
+            "run. Commits beyond the cap stay queued in the state and are "
+            "reviewed on the next run, so none are skipped."
+        ),
     )
     update_state: bool = Field(
         default=True,
         description=(
-            "Record the checked tags on the workflow data branch after the run. "
-            "Set to false for a dry run."
+            "Record the checked tags and pending commits on the workflow data "
+            "branch after the run. Set to false for a dry run."
         ),
     )
 
@@ -343,23 +348,104 @@ class ReleaseWatchOutput(BaseModel):
     reports_markdown: str
 
 
+class RepoWatchState(BaseModel):
+    """Per-repository watch state: current tag and the commits still to review."""
+
+    tag: str
+    previous_tag: str | None = None
+    pending: list[str] = []
+
+
+def _parse_watch_state(raw: object) -> RepoWatchState | None:
+    """Parse one repository's state entry, migrating the plain-tag format."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return RepoWatchState(tag=raw)
+    if isinstance(raw, dict):
+        return RepoWatchState(
+            tag=raw.get("tag", ""),
+            previous_tag=raw.get("previous_tag"),
+            pending=list(raw.get("pending", [])),
+        )
+    return None
+
+
+async def _analyze_commit_shas(
+    repository: str,
+    shas: list[str],
+    language_profile: Any,
+) -> tuple[list[CommitFinding], list[str]]:
+    """Analyze a list of commit SHAs; returns findings and report sections."""
+    findings: list[CommitFinding] = []
+    sections: list[str] = []
+    for sha in shas:
+        detail = await github_api.fetch_commit_detail(repository, sha)
+        files = [
+            analysis.CommitFile(
+                filename=file.get("filename", ""),
+                status=file.get("status", "modified"),
+                additions=file.get("additions", 0),
+                deletions=file.get("deletions", 0),
+                patch=file.get("patch"),
+            )
+            for file in detail.get("files", [])
+        ]
+        commit_analysis = analysis.analyze_commit(files, language_profile)
+        commit_info = detail.get("commit", {})
+        message = commit_info.get("message", "")
+        author = (commit_info.get("author") or {}).get("name")
+        date = (commit_info.get("committer") or {}).get("date")
+        findings.append(
+            CommitFinding(
+                sha=sha,
+                message=message.splitlines()[0] if message else "",
+                author=author,
+                date=date,
+                change_types=commit_analysis.change_types,
+                suspicious=commit_analysis.suspicious,
+                files_changed=commit_analysis.files_changed,
+                additions=commit_analysis.additions,
+                deletions=commit_analysis.deletions,
+            )
+        )
+        sections.append(
+            analysis.format_commit_section(sha, message, author, date, commit_analysis)
+        )
+    return findings, sections
+
+
 async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
-    """Check every watched repository for releases newer than the recorded tag."""
+    """Check every watched repository for releases newer than the recorded tag.
+
+    Commits are never skipped: when a range holds more commits than max_commits,
+    the unreviewed SHAs stay queued in the state (as a per-repository pending
+    list) and are reviewed on the next run. A repository reports up-to-date
+    only once its queue is empty and its tag matches the latest release.
+    """
     repositories = data.repositories
     if repositories is None:
         watch_file = await github_api.fetch_file_content(
             _CONFIG_REPOSITORY, _WATCHLIST_PATH, _CONFIG_BRANCH
         )
+        if watch_file is None:
+            raise workflows.WorkflowError(
+                f"watchlist {_WATCHLIST_PATH!r} not found on branch {_CONFIG_BRANCH!r}"
+            )
         repositories = json.loads(watch_file["text"])
 
-    state: dict[str, str] = {}
+    state: dict[str, RepoWatchState] = {}
     state_sha: str | None = None
     state_file = await github_api.fetch_file_content(
         _CONFIG_REPOSITORY, _STATE_PATH, _CONFIG_BRANCH
     )
     if state_file is not None:
-        state = json.loads(state_file["text"])
+        raw_state = json.loads(state_file["text"])
         state_sha = state_file.get("sha")
+        for repository, raw_entry in raw_state.items():
+            parsed = _parse_watch_state(raw_entry)
+            if parsed is not None:
+                state[repository] = parsed
 
     results: list[RepoWatchResult] = []
     changed = False
@@ -383,36 +469,105 @@ async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
             )
             continue
 
-        checked_tag = state.get(repository)
-        if checked_tag == latest_tag:
+        entry = state.get(repository)
+        resume = entry is not None and entry.tag == latest_tag and bool(entry.pending)
+
+        if entry is not None and entry.tag == latest_tag and not entry.pending:
             results.append(
                 RepoWatchResult(
                     repository=repository,
                     latest_tag=latest_tag,
-                    previously_checked_tag=checked_tag,
+                    previously_checked_tag=entry.previous_tag,
                     status="up-to-date",
                 )
             )
             continue
 
-        check = await run_release_check(
-            ReleaseCheckInput(
-                repository=repository,
-                release_tag=latest_tag,
-                previous_tag=checked_tag,
-                max_commits=data.max_commits,
+        if resume:
+            base = entry.previous_tag
+            range_description = (
+                f"`{base}` → `{latest_tag}` (resumed: {min(len(entry.pending), data.max_commits)} "
+                f"commit(s) reviewed this run, {max(0, len(entry.pending) - data.max_commits)} still queued)"
             )
+        else:
+            # A new release: build the review queue for the whole range.
+            base = entry.tag if entry is not None else None
+            if base is None:
+                release_commit_date = await github_api.fetch_commit_date(
+                    repository, latest_tag
+                )
+                if release_commit_date is None:
+                    results.append(
+                        RepoWatchResult(
+                            repository=repository,
+                            status="error: latest tag not resolvable",
+                        )
+                    )
+                    continue
+                base = await _previous_tag(
+                    repository, latest_tag, release_commit_date
+                )
+            if base is not None:
+                comparison = await github_api.fetch_compare(
+                    repository, base, latest_tag
+                )
+                queue = [
+                    commit.get("sha", "")
+                    for commit in comparison.get("commits", [])
+                    if commit.get("sha")
+                ]
+                range_description = f"`{base}` → `{latest_tag}`"
+            else:
+                entries = await github_api.fetch_commits_at_ref(
+                    repository, latest_tag, 100
+                )
+                queue = [
+                    commit.get("sha", "")
+                    for commit in entries
+                    if commit.get("sha")
+                ]
+                range_description = (
+                    f"no previous tag found; the last {len(queue)} commit(s) ending at "
+                    f"`{latest_tag}`"
+                )
+            entry = RepoWatchState(
+                tag=latest_tag, previous_tag=base, pending=queue
+            )
+            if len(queue) > data.max_commits:
+                range_description += (
+                    f" — {len(queue) - data.max_commits} commit(s) queued for later runs"
+                )
+
+        await github_api.fetch_repository(repository)
+        languages = await github_api.fetch_languages(repository)
+        language_profile = analysis.language_suffix_profile(languages)
+
+        chunk = entry.pending[: data.max_commits]
+        entry.pending = entry.pending[data.max_commits :]
+        findings, sections = await _analyze_commit_shas(
+            repository, chunk, language_profile
         )
-        state[repository] = latest_tag
+        suspicious_commit_count = sum(1 for finding in findings if finding.suspicious)
+        report = _build_report(
+            repository=repository,
+            release_tag=latest_tag,
+            range_description=range_description,
+            findings=findings,
+            suspicious_commit_count=suspicious_commit_count,
+            sections=sections,
+        )
+
+        state[repository] = entry
         changed = True
         results.append(
             RepoWatchResult(
                 repository=repository,
                 latest_tag=latest_tag,
-                previously_checked_tag=checked_tag,
-                status="checked",
-                suspicious_commit_count=check.suspicious_commit_count,
-                report_markdown=check.report_markdown,
+                previously_checked_tag=entry.previous_tag,
+                status="checked" if not entry.pending else "partial",
+                suspicious_commit_count=suspicious_commit_count,
+                commits_remaining=len(entry.pending),
+                report_markdown=report,
             )
         )
 
@@ -421,9 +576,14 @@ async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
             _CONFIG_REPOSITORY,
             _STATE_PATH,
             _CONFIG_BRANCH,
-            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            json.dumps(
+                {repo: entry.model_dump() for repo, entry in state.items()},
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
             state_sha,
-            "release watch: record checked tags",
+            "release watch: record checked tags and pending commits",
         )
 
     reports = "\n\n---\n\n".join(
