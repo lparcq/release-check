@@ -139,24 +139,39 @@ async def fetch_commit_detail(repository: str, sha: str) -> dict[str, Any]:
     name="github_fetch_latest_release",
     start_to_close_timeout=timedelta(seconds=30),
 )
-async def fetch_latest_release(repository: str) -> dict[str, Any]:
-    """Fetch the repository latest published release."""
-    return await _get_json(f"/repos/{repository}/releases/latest")
+async def fetch_latest_release(repository: str) -> dict[str, Any] | None:
+    """Fetch the repository latest published release, or None when it has none."""
+    import httpx
+
+    try:
+        return await _get_json(f"/repos/{repository}/releases/latest")
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 404:
+            return None
+        raise
 
 
 @workflows.activity(
     name="github_fetch_file_content",
     start_to_close_timeout=timedelta(seconds=30),
 )
-async def fetch_file_content(repository: str, path: str, ref: str) -> dict[str, Any]:
+async def fetch_file_content(repository: str, path: str, ref: str) -> dict[str, Any] | None:
     """Fetch a text file content and blob SHA from a repository branch.
 
-    Returns {"sha": str | None, "text": str}. A missing file (404) raises
-    httpx.HTTPStatusError, which the workflow treats as empty state.
+    Returns {"sha": str | None, "text": str}, or None when the file does not
+    exist (404).
     """
     import base64
+    import httpx
 
-    data = await _get_json(f"/repos/{repository}/contents/{path}", params={"ref": ref})
+    try:
+        data = await _get_json(
+            f"/repos/{repository}/contents/{path}", params={"ref": ref}
+        )
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 404:
+            return None
+        raise
     raw = data.get("content") or ""
     if data.get("encoding") == "base64":
         text = base64.b64decode(raw).decode("utf-8")
