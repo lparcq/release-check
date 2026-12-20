@@ -594,7 +594,16 @@ async def run_release_watch(data: ReleaseWatchInput) -> ReleaseWatchOutput:
     return ReleaseWatchOutput(results=results, reports_markdown=reports)
 
 
-@workflows.workflow.define(name="release_suspicion_check")
+@workflows.workflow.define(
+    name="release_suspicion_check",
+    workflow_description=(
+        "Audit the commits behind a GitHub release tag for suspicious activity: "
+        "encoded or binary data, suspicious URLs, code unrelated to the "
+        "repository, massive changes. Give it a repository and a release tag, "
+        "with an optional previous_tag base of the range. (depends on the "
+        "GITHUB_TOKEN secret for API rate limit and optional private access)"
+    ),
+)
 class ReleaseSuspicionCheck:
     """Check the commits behind a release tag for suspicious activity."""
 
@@ -603,7 +612,17 @@ class ReleaseSuspicionCheck:
         return await run_release_check(data)
 
 
-@workflows.workflow.define(name="release_watch")
+@workflows.workflow.define(
+    name="release_watch",
+    workflow_description=(
+        "Check every watched repository for releases newer than the recorded "
+        "tag, audit the new commits and queue anything beyond the run cap for "
+        "the next run. (depends on the GITHUB_TOKEN secret for API rate limit, "
+        "the GITHUB_WRITE_TOKEN secret to persist state, and "
+        "config/watched_repos.json plus config/checked_tags.json on the "
+        "workflow/release_suspicion_check branch)"
+    ),
+)
 class ReleaseWatch:
     """Check watched repositories for releases newer than the recorded tag."""
 
@@ -618,7 +637,9 @@ class ReleaseWatch:
     workflow_description=(
         "Audits the commits behind a GitHub release tag for suspicious activity: "
         "encoded or binary data, suspicious URLs, code unrelated to the repository, "
-        "massive changes. Give it a repository and a release tag."
+        "massive changes. Give it a repository and a release tag. "
+        "(depends on the GITHUB_TOKEN secret for API rate limit and optional "
+        "private access)"
     ),
 )
 class ReleaseCheckAssistant(workflows.InteractiveWorkflow):
