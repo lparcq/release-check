@@ -35,9 +35,7 @@
     "tag": "6.1.1"
   },
   "junkerderprovinz/arrowloop": {
-    "pending": [
-      "51ed2f5560bc61f4b07c8202179cda0761232d93"
-    ],
+    "pending": [],
     "previous_tag": "v3.5.0",
     "tag": "v3.5.2"
   }
